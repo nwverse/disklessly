@@ -69,8 +69,22 @@ cp -R "$ROOT/Sources/disklessly/web" "$APP/Contents/Resources/web"
 cp "$ROOT/LICENSE" "$ROOT/THIRD_PARTY_NOTICES.md" "$ROOT/PRIVACY.md" "$APP/Contents/Resources/"
 cp "$ROOT/packaging/Info.plist" "$APP/Contents/Info.plist"
 GOOGLE_OAUTH="${DISKLESSLY_GOOGLE_OAUTH:-$HOME/.disklessly-oauth/gdrive-client.json}"
+OAUTH_BUNDLE="$APP/Contents/Resources/google-oauth.json"
 if [[ -s "$GOOGLE_OAUTH" ]]; then
-  cp "$GOOGLE_OAUTH" "$APP/Contents/Resources/google-oauth.json"
+  # The source client in ~/.disklessly-oauth is commonly 0600. The bundle copy must be
+  # world-readable (0644): RcloneBackend.googleClient() treats an unreadable bundle file
+  # like a missing client and silently falls back to rclone's shared OAuth client (#47).
+  install -m 0644 "$GOOGLE_OAUTH" "$OAUTH_BUNDLE"
+  if [[ ! -r "$OAUTH_BUNDLE" ]]; then
+    echo "build-app: bundled Google OAuth client is not readable: $OAUTH_BUNDLE" >&2
+    exit 70
+  fi
+  oauth_mode="$(stat -f '%Lp' "$OAUTH_BUNDLE")"
+  if [[ "$oauth_mode" != "644" ]]; then
+    echo "build-app: google-oauth.json mode is $oauth_mode, expected 644" >&2
+    exit 70
+  fi
+  echo "build-app: bundled Google OAuth client ($GOOGLE_OAUTH -> $OAUTH_BUNDLE, mode $oauth_mode)"
 else
   echo "build-app: no Google OAuth client ($GOOGLE_OAUTH); Google Drive will use rclone's shared client" >&2
 fi
