@@ -164,6 +164,13 @@ final class SessionsCloudIndexTests: XCTestCase {
         XCTAssertEqual(try SessionsArguments.parse(["--apply", "--exclude-from", "-"]).excludeFrom, "-")
         XCTAssertEqual(try SessionsArguments.parse(["--exclude-from", "/tmp/refs.txt", "--days", "3"]).excludeFrom, "/tmp/refs.txt")
         XCTAssertThrowsError(try SessionsArguments.parse(["--exclude-from"]))
+        // #96 --sort flag: default age, explicit size/age case-insensitive, invalid rejected.
+        XCTAssertEqual(try SessionsArguments.parse(["--apply"]).sort, .age)
+        XCTAssertEqual(try SessionsArguments.parse(["--apply", "--sort", "size"]).sort, .size)
+        XCTAssertEqual(try SessionsArguments.parse(["--sort", "AGE"]).sort, .age)
+        XCTAssertThrowsError(try SessionsArguments.parse(["--sort", "newest"])) { error in
+            XCTAssertEqual((error as? DisklesslyError)?.exitCode, 2)
+        }
     }
 
     // MARK: status

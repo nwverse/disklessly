@@ -212,13 +212,15 @@ public struct SessionsArguments: Equatable {
     public var legacy: Bool
     /// `sessions --exclude-from FILE|-`: `-` reads standard input.
     public var excludeFrom: String?
+    /// `sessions --sort size|age` (default `age`): archive largest sessions first or oldest first (#96).
+    public var sort: SessionSort
     /// `sessions list --state`: a row state or `all`.
     public var state: String
     public var tool: String?
     public var digest: Bool
     public var checkSegments: Bool
 
-    public init(command: Command, apply: Bool = false, days: Int? = nil, home: String? = nil, encrypt: Bool = false, query: String? = nil, limit: Int? = nil, to: String? = nil, legacy: Bool = false, excludeFrom: String? = nil, state: String = "all", tool: String? = nil, digest: Bool = false, checkSegments: Bool = false) {
+    public init(command: Command, apply: Bool = false, days: Int? = nil, home: String? = nil, encrypt: Bool = false, query: String? = nil, limit: Int? = nil, to: String? = nil, legacy: Bool = false, excludeFrom: String? = nil, state: String = "all", tool: String? = nil, digest: Bool = false, checkSegments: Bool = false, sort: SessionSort = .age) {
         self.command = command
         self.apply = apply
         self.days = days
@@ -233,6 +235,7 @@ public struct SessionsArguments: Equatable {
         self.tool = tool
         self.digest = digest
         self.checkSegments = checkSegments
+        self.sort = sort
     }
 
     public static func parse(_ args: [String]) throws -> SessionsArguments {
@@ -249,11 +252,18 @@ public struct SessionsArguments: Equatable {
             var home: String?
             var encrypt = false
             var excludeFrom: String?
+            var sort: SessionSort = .age
             while let flag = rest.first {
                 rest.removeFirst()
                 switch flag {
                 case "--apply": apply = true
                 case "--encrypt": encrypt = true
+                case "--sort":
+                    let raw = try value("--sort")
+                    guard let parsed = SessionSort.parse(raw) else {
+                        throw DisklesslyError.usage("invalid --sort \(raw) (expected size|age)")
+                    }
+                    sort = parsed
                 case "--exclude-from":
                     guard let next = rest.first, next == "-" || !next.hasPrefix("-") else { throw DisklesslyError.usage("invalid --exclude-from") }
                     rest.removeFirst()
@@ -266,7 +276,7 @@ public struct SessionsArguments: Equatable {
                 default: throw DisklesslyError.usage("unknown sessions option \(flag)")
                 }
             }
-            return SessionsArguments(command: .tier, apply: apply, days: days, home: home, encrypt: encrypt, excludeFrom: excludeFrom)
+            return SessionsArguments(command: .tier, apply: apply, days: days, home: home, encrypt: encrypt, excludeFrom: excludeFrom, sort: sort)
         }
         rest.removeFirst()
         switch head {

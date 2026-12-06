@@ -94,6 +94,116 @@ final class SessionTests: XCTestCase {
         XCTAssertTrue(try SessionArchive.search(config: config, query: "blender").isEmpty)
     }
 
+    func testTierSortSizeOrdersLargestColdSessionFirst() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let home = root.appendingPathComponent("home")
+        let sessions = home.appendingPathComponent(".pi/agent/sessions")
+        try FileManager.default.createDirectory(at: sessions, withIntermediateDirectories: true)
+        let now = Date()
+        let old = now.addingTimeInterval(-(30 * 24 * 60 * 60))
+        // Three cold transcripts with distinct sizes; names are not size-ordered on disk.
+        let small = sessions.appendingPathComponent("aaa-small.jsonl")
+        let large = sessions.appendingPathComponent("zzz-large.jsonl")
+        let medium = sessions.appendingPathComponent("mmm-medium.jsonl")
+        try Data(repeating: 0x61, count: 100).write(to: small)
+        try Data(repeating: 0x62, count: 9_000).write(to: large)
+        try Data(repeating: 0x63, count: 5_000).write(to: medium)
+        for url in [small, large, medium] {
+            try FileManager.default.setAttributes([.modificationDate: old], ofItemAtPath: url.path)
+        }
+        var config = RuntimeConfig(repoPath: root.appendingPathComponent("repo").path, cacheDir: root.appendingPathComponent("cache").path, stateDir: root.appendingPathComponent("state").path, mountRoot: root.appendingPathComponent("mnt").path, stubDir: root.appendingPathComponent("apps").path)
+        config.sessionRoots = [SessionRoot(tool: "pi", directory: sessions.path)]
+        config.sessionColdDays = 14
+        let backend = try LocalFolderBackend(root: URL(fileURLWithPath: config.repoPath))
+
+        let ageOrder = try SessionArchive.tier(config: config, backend: backend, now: now, apply: false, isOpen: { _ in false }, sort: .age)
+        // All share the same mtime; the path tie-break gives lexicographic order.
+        XCTAssertEqual(ageOrder.cold.map { ($0 as NSString).lastPathComponent },
+                       ["aaa-small.jsonl", "mmm-medium.jsonl", "zzz-large.jsonl"])
+
+        let sizeOrder = try SessionArchive.tier(config: config, backend: backend, now: now, apply: false, isOpen: { _ in false }, sort: .size)
+        XCTAssertEqual(sizeOrder.cold.map { ($0 as NSString).lastPathComponent },
+                       ["zzz-large.jsonl", "mmm-medium.jsonl", "aaa-small.jsonl"])
+    }
+
+    // #97 review P0: the size ordering must survive into the apply/pack/settle path. The packer groups by
+    // (tool, project, month) and historically re-sorted members by path, which discarded the CLI sort during
+    // `sessions --apply --sort size`; an early stop would then archive the smallest sessions first.
+    func testApplyWithSizeSortSettlesLargestSessionFirst() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let home = root.appendingPathComponent("home")
+        let sessions = home.appendingPathComponent(".pi/agent/sessions")
+        try FileManager.default.createDirectory(at: sessions, withIntermediateDirectories: true)
+        let now = Date()
+        let old = now.addingTimeInterval(-(30 * 24 * 60 * 60))
+        let small = sessions.appendingPathComponent("aaa-small.jsonl")
+        let large = sessions.appendingPathComponent("zzz-large.jsonl")
+        let medium = sessions.appendingPathComponent("mmm-medium.jsonl")
+        try Data(repeating: 0x61, count: 100).write(to: small)
+        try Data(repeating: 0x62, count: 9_000).write(to: large)
+        try Data(repeating: 0x63, count: 5_000).write(to: medium)
+        for url in [small, large, medium] {
+            try FileManager.default.setAttributes([.modificationDate: old], ofItemAtPath: url.path)
+        }
+        var config = RuntimeConfig(repoPath: root.appendingPathComponent("repo").path, cacheDir: root.appendingPathComponent("cache").path, stateDir: root.appendingPathComponent("state").path, mountRoot: root.appendingPathComponent("mnt").path, stubDir: root.appendingPathComponent("apps").path)
+        config.sessionRoots = [SessionRoot(tool: "pi", directory: sessions.path)]
+        config.sessionColdDays = 14
+        let backend = try LocalFolderBackend(root: URL(fileURLWithPath: config.repoPath))
+
+        var deleteOrder: [String] = []
+        let report = try SessionArchive.tier(
+            config: config, backend: backend, now: now, apply: true, isOpen: { _ in false },
+            beforeDelete: { path in deleteOrder.append((path as NSString).lastPathComponent) },
+            sort: .size
+        )
+        XCTAssertTrue(report.applied)
+        XCTAssertEqual(deleteOrder, ["zzz-large.jsonl", "mmm-medium.jsonl", "aaa-small.jsonl"],
+                       "beforeDelete/settle order must follow size-descending sort during apply")
+        XCTAssertEqual(report.archived.map { ($0.path as NSString).lastPathComponent },
+                       ["zzz-large.jsonl", "mmm-medium.jsonl", "aaa-small.jsonl"],
+                       "report.archived order must be largest-first")
+        // The largest session's bytes must be in the first emitted segment/group.
+        XCTAssertEqual(report.segments.count, 1)
+        let segmentData = try backend.get(report.segments[0], range: nil)
+        XCTAssertFalse(segmentData.isEmpty)
+    }
+
+    // #97 review P2: the terminal 100% progress callback must not be emitted twice (the last member iteration
+    // already reports processed == total), which printed a duplicate final TTY line.
+    func testApplyProgressEmitsExactlyOneCompleteState() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let home = root.appendingPathComponent("home")
+        let sessions = home.appendingPathComponent(".pi/agent/sessions")
+        try FileManager.default.createDirectory(at: sessions, withIntermediateDirectories: true)
+        let now = Date()
+        let old = now.addingTimeInterval(-(30 * 24 * 60 * 60))
+        for (name, bytes) in [("a.jsonl", 100), ("b.jsonl", 200)] {
+            let url = sessions.appendingPathComponent(name)
+            try Data(repeating: 0x61, count: bytes).write(to: url)
+            try FileManager.default.setAttributes([.modificationDate: old], ofItemAtPath: url.path)
+        }
+        var config = RuntimeConfig(repoPath: root.appendingPathComponent("repo").path, cacheDir: root.appendingPathComponent("cache").path, stateDir: root.appendingPathComponent("state").path, mountRoot: root.appendingPathComponent("mnt").path, stubDir: root.appendingPathComponent("apps").path)
+        config.sessionRoots = [SessionRoot(tool: "pi", directory: sessions.path)]
+        config.sessionColdDays = 14
+        let backend = try LocalFolderBackend(root: URL(fileURLWithPath: config.repoPath))
+
+        var completeCallbacks = 0
+        var lastFraction: Double?
+        _ = try SessionArchive.tier(
+            config: config, backend: backend, now: now, apply: true, isOpen: { _ in false },
+            sort: .age,
+            progress: { progress in
+                if progress.total > 0 && progress.processed == progress.total { completeCallbacks += 1 }
+                lastFraction = progress.fraction
+            }
+        )
+        XCTAssertEqual(completeCallbacks, 1, "exactly one 100% progress callback is allowed")
+        XCTAssertEqual(lastFraction, 1.0)
+    }
+
     func testHomeEnvironmentControlsSessionDiscovery() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

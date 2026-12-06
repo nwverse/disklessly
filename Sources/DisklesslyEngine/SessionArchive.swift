@@ -143,7 +143,7 @@ public enum SessionArchive {
     /// deleted in this run (`reference check failed`).
     /// `requireRepoMarker` refuses `apply` (exit 4) unless the repo's `repo.json`
     /// answers, before anything is uploaded or deleted.
-    public static func tier(config: RuntimeConfig, backend: any StorageBackend, now: Date = Date(), apply: Bool = false, coldDays: Int? = nil, home: String? = nil, environment: [String: String] = ProcessInfo.processInfo.environment, tools: Set<String>? = nil, only: Set<String>? = nil, isOpen: (String) -> Bool = { _ in false }, secrets: (any SecretStore)? = nil, encrypt: Bool = false, beforeDelete: ((String) -> Void)? = nil, afterIndexCommit: (() throws -> Void)? = nil, exclusions: (() -> SessionExclusions)? = nil, requireRepoMarker: Bool = false) throws -> SessionReport {
+    public static func tier(config: RuntimeConfig, backend: any StorageBackend, now: Date = Date(), apply: Bool = false, coldDays: Int? = nil, home: String? = nil, environment: [String: String] = ProcessInfo.processInfo.environment, tools: Set<String>? = nil, only: Set<String>? = nil, isOpen: (String) -> Bool = { _ in false }, secrets: (any SecretStore)? = nil, encrypt: Bool = false, beforeDelete: ((String) -> Void)? = nil, afterIndexCommit: (() throws -> Void)? = nil, exclusions: (() -> SessionExclusions)? = nil, requireRepoMarker: Bool = false, sort: SessionSort = .age, progress: ((SessionProgress) -> Void)? = nil) throws -> SessionReport {
         let days = coldDays ?? config.sessionColdDays
         // Sessions named by running agents or herdr's layout count as referenced,
         // like `--exclude-from` entries. The scan runs again before each delete.
@@ -168,7 +168,10 @@ public enum SessionArchive {
         }
         let decisions = candidates.map { SessionTiering.decide($0, now: now, coldDays: days) }
         let picked = { (path: String) in only.map { $0.contains(path) } ?? true }
-        let cold = decisions.filter { $0.cold && picked($0.candidate.path) }.map(\.candidate)
+        let cold = SessionTiering.sorted(
+            decisions.filter { $0.cold && picked($0.candidate.path) }.map(\.candidate),
+            by: sort
+        )
         let skipped = decisions.filter { !$0.cold }.map { ($0.candidate.path, $0.reason) }
             + decisions.filter { $0.cold && !picked($0.candidate.path) }.map { ($0.candidate.path, "not selected") }
             + referencedSkips + restored
@@ -187,7 +190,7 @@ public enum SessionArchive {
             if live.failed { listingFailed = true }
             return listingFailed ? "reference check failed" : nil
         }
-        return try SessionTierV2.apply(config: config, backend: backend, now: now, cold: cold, skipped: skipped, secrets: secrets, encrypt: encrypt, isOpen: isOpen, beforeDelete: beforeDelete, afterIndexCommit: afterIndexCommit, referenced: stillReferenced)
+        return try SessionTierV2.apply(config: config, backend: backend, now: now, cold: cold, skipped: skipped, secrets: secrets, encrypt: encrypt, isOpen: isOpen, beforeDelete: beforeDelete, afterIndexCommit: afterIndexCommit, referenced: stillReferenced, progress: progress, sort: sort)
     }
 
     /// Archived (cold) sessions for the dashboard. It never runs the legacy JSON

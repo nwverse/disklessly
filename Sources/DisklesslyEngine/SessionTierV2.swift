@@ -4,7 +4,7 @@ import DisklesslyCore
 import DisklesslySessions
 
 enum SessionTierV2 {
-    static func apply(config: RuntimeConfig, backend: any StorageBackend, now: Date, cold: [SessionCandidate], skipped: [(String, String)], secrets: (any SecretStore)?, encrypt: Bool, isOpen: (String) -> Bool, beforeDelete: ((String) -> Void)?, afterIndexCommit: (() throws -> Void)?, referenced: @escaping (String, String) -> String? = { _, _ in nil }) throws -> SessionReport {
+    static func apply(config: RuntimeConfig, backend: any StorageBackend, now: Date, cold: [SessionCandidate], skipped: [(String, String)], secrets: (any SecretStore)?, encrypt: Bool, isOpen: (String) -> Bool, beforeDelete: ((String) -> Void)?, afterIndexCommit: (() throws -> Void)?, referenced: @escaping (String, String) -> String? = { _, _ in nil }, progress: ((SessionProgress) -> Void)? = nil, sort: SessionSort = .age) throws -> SessionReport {
         let lockURL = URL(fileURLWithPath: config.stateDir).appendingPathComponent("locks/sessions.lock")
         try FileManager.default.createDirectory(at: lockURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         var lock = FileLock(path: lockURL.path)
@@ -71,7 +71,14 @@ enum SessionTierV2 {
         // unchanged) is settled against that segment instead of being uploaded again,
         // so no orphan copy is left behind.
         let described = try reuseStored(drafts, deviceId: device.deviceId, database: database, backend: backend, config: config, secrets: store, isOpen: isOpen, beforeDelete: beforeDelete, referenced: referenced, retext: retext, kept: &kept, archived: &archived)
-        let groups = pack(described, deviceId: device.deviceId, config: config, encrypted: key != nil)
+        // Progress denominator is the sessions that reached the pack/settle stage; earlier read/digest failures are
+        // already in extraSkipped. The CLI renders this only on a TTY (#96).
+        let progressTotal = described.count
+        let progressTotalBytes = described.reduce(Int64(0)) { $0 + $1.member.size }
+        var progressProcessed = 0
+        var progressBytes: Int64 = 0
+        progress?(SessionProgress(processed: 0, total: progressTotal, bytesProcessed: 0, totalBytes: progressTotalBytes))
+        let groups = pack(described, deviceId: device.deviceId, config: config, encrypted: key != nil, sort: sort)
         var segments: [String] = []
         for group in groups {
             let built = try SegmentWriter.build(deviceId: device.deviceId, tool: group.tool, now: now, members: group.members, key: key, project: group.project, month: group.month)
@@ -101,7 +108,15 @@ enum SessionTierV2 {
                 } else {
                     archived.append(archivedItem(member))
                 }
+                progressProcessed += 1
+                progressBytes += member.size
+                progress?(SessionProgress(processed: progressProcessed, total: progressTotal, bytesProcessed: progressBytes, totalBytes: progressTotalBytes))
             }
+        }
+        // The inner loop already emits the 100% state after the last member; only emit the terminal callback
+        // when there were no described members (the initial 0/total=0 callback is the only one otherwise).
+        if progressProcessed < progressTotal {
+            progress?(SessionProgress(processed: progressTotal, total: progressTotal, bytesProcessed: progressTotalBytes, totalBytes: progressTotalBytes))
         }
         // Original size of what this run archived, so a member kept local is not counted.
         let uploadedBytes = archived.reduce(Int64(0)) { $0 + $1.bytes }
@@ -402,7 +417,13 @@ enum SessionTierV2 {
     }
 
     /// Segments are grouped by (tool, project, month), then cut by size.
-    private static func pack(_ drafts: [Snap], deviceId: String, config: RuntimeConfig, encrypted: Bool) -> [Group] {
+    ///
+    /// `sort` carries the CLI's candidate ordering into the apply path (#97 P0): for `.size` the incoming
+    /// size-descending order is preserved inside each partition (with a path tie-break) and partitions are
+    /// emitted largest-total-bytes first, so an early stop during `sessions --apply --sort size` has already
+    /// uploaded and settled the biggest sessions. `.age` keeps the historical lexicographic path order inside
+    /// partitions and the lexicographic partition order, so the default behavior is unchanged.
+    private static func pack(_ drafts: [Snap], deviceId: String, config: RuntimeConfig, encrypted: Bool, sort: SessionSort = .age) -> [Group] {
         struct Partition: Hashable, Comparable {
             var tool: String
             var project: String
@@ -416,10 +437,34 @@ enum SessionTierV2 {
                       project: SessionIdentity.projectKey(cwd: snap.member.cwd, encrypted: encrypted),
                       month: SessionIdentity.month(mtimeNs: snap.member.mtimeNs))
         }
+        let orderedPartitions: [Partition]
+        switch sort {
+        case .age:
+            orderedPartitions = byPartition.keys.sorted()
+        case .size:
+            orderedPartitions = byPartition.keys.sorted { lhs, rhs in
+                let lhsBytes = (byPartition[lhs] ?? []).reduce(Int64(0)) { $0 + $1.member.size }
+                let rhsBytes = (byPartition[rhs] ?? []).reduce(Int64(0)) { $0 + $1.member.size }
+                if lhsBytes != rhsBytes { return lhsBytes > rhsBytes }
+                return lhs < rhs
+            }
+        }
         var groups: [Group] = []
-        for partition in byPartition.keys.sorted() {
+        for partition in orderedPartitions {
             let tool = partition.tool
-            let ordered = (byPartition[partition] ?? []).sorted { $0.member.path < $1.member.path }
+            let members = byPartition[partition] ?? []
+            let ordered: [Snap]
+            switch sort {
+            case .age:
+                ordered = members.sorted { $0.member.path < $1.member.path }
+            case .size:
+                // Preserve the incoming size-descending candidate order (the caller sorted `cold`), with the
+                // same deterministic path tie-break SessionTiering.sorted uses for equal sizes.
+                ordered = members.sorted { lhs, rhs in
+                    if lhs.member.size != rhs.member.size { return lhs.member.size > rhs.member.size }
+                    return lhs.member.path < rhs.member.path
+                }
+            }
             var current: [SessionMemberDraft] = []
             var used: UInt64 = 0
             func flush() {
