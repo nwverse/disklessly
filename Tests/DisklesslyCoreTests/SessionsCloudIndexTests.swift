@@ -171,6 +171,19 @@ final class SessionsCloudIndexTests: XCTestCase {
         XCTAssertThrowsError(try SessionsArguments.parse(["--sort", "newest"])) { error in
             XCTAssertEqual((error as? DisklesslyError)?.exitCode, 2)
         }
+        // #96 follow-up: tier --limit N parses only on the tier command and validates positive integers.
+        XCTAssertNil(try SessionsArguments.parse(["--apply"]).tierLimit)
+        XCTAssertEqual(try SessionsArguments.parse(["--apply", "--sort", "size", "--limit", "50"]).tierLimit, 50)
+        XCTAssertEqual(try SessionsArguments.parse(["--limit", "1"]).tierLimit, 1)
+        XCTAssertThrowsError(try SessionsArguments.parse(["--limit", "0"])) { error in
+            XCTAssertEqual((error as? DisklesslyError)?.exitCode, 2)
+        }
+        XCTAssertThrowsError(try SessionsArguments.parse(["--limit", "big"])) { error in
+            XCTAssertEqual((error as? DisklesslyError)?.exitCode, 2)
+        }
+        // The tier --limit must not be confused with the list/search row cap.
+        XCTAssertEqual(try SessionsArguments.parse(["list", "--limit", "7"]).limit, 7)
+        XCTAssertNil(try SessionsArguments.parse(["list", "--limit", "7"]).tierLimit)
     }
 
     // MARK: status

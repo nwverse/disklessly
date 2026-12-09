@@ -80,7 +80,7 @@ Encrypted images
   images encrypt on|off           encrypt new packs before upload (pack --encrypt overrides)
 
 Coding-agent sessions
-  sessions [--apply] [--sort size|age] [--days N] [--home DIR] [--encrypt] [--exclude-from FILE|-]
+  sessions [--apply] [--sort size|age] [--limit N] [--days N] [--home DIR] [--encrypt] [--exclude-from FILE|-]
   sessions list [--state archived|remote|restored|keptLocal|pendingDelete|all] [--tool ID] [--limit N] [--digest]
   sessions status [--check-segments] | sessions search QUERY [--limit N]
   sessions restore ID|PATH [--to PATH] | sessions reindex | sessions migrate | sessions verify [--legacy]
@@ -118,7 +118,7 @@ Container images (Docker, Podman)
   containers restore RECORD | containers clean ENGINE/ID | containers forget RECORD
 
 Coding-agent sessions
-  sessions [--apply] [--sort size|age] [--days N] [--home DIR] [--encrypt] [--exclude-from FILE|-]
+  sessions [--apply] [--sort size|age] [--limit N] [--days N] [--home DIR] [--encrypt] [--exclude-from FILE|-]
   sessions list [--state archived|remote|restored|keptLocal|pendingDelete|all] [--tool ID] [--limit N] [--digest]
   sessions status [--check-segments] | sessions search QUERY [--limit N]
   sessions restore ID|PATH [--to PATH] | sessions reindex | sessions migrate | sessions verify [--legacy]
@@ -658,17 +658,16 @@ do {
                     }
                 }
             }
-            // Progress line on stderr only for an interactive TTY and non-JSON runs; the callback is invoked per
-            // archived session and renders a fixed-width bar (#96). Non-TTY/JSON runs stay silent and keep output
-            // machine-parseable.
-            let progress: ((SessionProgress) -> Void)? = { p in
-                guard !json, isatty(STDERR_FILENO) == 1 else { return }
-                FileHandle.standardError.write(Data("\r\(p.renderBar())".utf8))
-                if p.processed >= p.total && p.total > 0 {
-                    FileHandle.standardError.write(Data("\n".utf8))
-                }
+            // Progress on stderr (#96): a fixed-width bar on a TTY (one trailing newline at completion or on
+            // error), and throttled plain log lines for non-TTY sinks (launchd/cron/`nohup > log`) so a redirected
+            // run is observable instead of silent until exit. JSON runs stay machine-parseable and emit nothing.
+            let progressReporter = SessionProgressReporter(isTTY: !json && isatty(STDERR_FILENO) == 1)
+            let progress: ((SessionProgress) -> Void)? = json ? nil : { p in progressReporter.report(p) }
+            let report: SessionReport
+            do {
+                defer { progressReporter.finish() }
+                report = try SessionArchive.tier(config: config, backend: parsed.apply ? sessionRepo() : engine.repo, apply: parsed.apply, coldDays: parsed.days, home: parsed.home, isOpen: liveSessionOpen, secrets: secrets, encrypt: parsed.encrypt, exclusions: exclusions, requireRepoMarker: true, sort: parsed.sort, limit: parsed.tierLimit, progress: progress)
             }
-            let report = try SessionArchive.tier(config: config, backend: parsed.apply ? sessionRepo() : engine.repo, apply: parsed.apply, coldDays: parsed.days, home: parsed.home, isOpen: liveSessionOpen, secrets: secrets, encrypt: parsed.encrypt, exclusions: exclusions, requireRepoMarker: true, sort: parsed.sort, progress: progress)
             emit(report.jsonObject())
         case .list:
             emit(try SessionArchive.listSessions(config: config, state: parsed.state, tool: parsed.tool, limit: parsed.limit, includeDigest: parsed.digest))

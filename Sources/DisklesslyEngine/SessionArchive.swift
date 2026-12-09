@@ -143,7 +143,9 @@ public enum SessionArchive {
     /// deleted in this run (`reference check failed`).
     /// `requireRepoMarker` refuses `apply` (exit 4) unless the repo's `repo.json`
     /// answers, before anything is uploaded or deleted.
-    public static func tier(config: RuntimeConfig, backend: any StorageBackend, now: Date = Date(), apply: Bool = false, coldDays: Int? = nil, home: String? = nil, environment: [String: String] = ProcessInfo.processInfo.environment, tools: Set<String>? = nil, only: Set<String>? = nil, isOpen: (String) -> Bool = { _ in false }, secrets: (any SecretStore)? = nil, encrypt: Bool = false, beforeDelete: ((String) -> Void)? = nil, afterIndexCommit: (() throws -> Void)? = nil, exclusions: (() -> SessionExclusions)? = nil, requireRepoMarker: Bool = false, sort: SessionSort = .age, progress: ((SessionProgress) -> Void)? = nil) throws -> SessionReport {
+    /// `limit` (the CLI `sessions --limit N`) keeps only the first N cold candidates after `sort` ordering; the
+    /// rest are reported in `skipped` with reason `limit` so a batched run is observable in the JSON report.
+    public static func tier(config: RuntimeConfig, backend: any StorageBackend, now: Date = Date(), apply: Bool = false, coldDays: Int? = nil, home: String? = nil, environment: [String: String] = ProcessInfo.processInfo.environment, tools: Set<String>? = nil, only: Set<String>? = nil, isOpen: (String) -> Bool = { _ in false }, secrets: (any SecretStore)? = nil, encrypt: Bool = false, beforeDelete: ((String) -> Void)? = nil, afterIndexCommit: (() throws -> Void)? = nil, exclusions: (() -> SessionExclusions)? = nil, requireRepoMarker: Bool = false, sort: SessionSort = .age, limit: Int? = nil, progress: ((SessionProgress) -> Void)? = nil) throws -> SessionReport {
         let days = coldDays ?? config.sessionColdDays
         // Sessions named by running agents or herdr's layout count as referenced,
         // like `--exclude-from` entries. The scan runs again before each delete.
@@ -168,13 +170,38 @@ public enum SessionArchive {
         }
         let decisions = candidates.map { SessionTiering.decide($0, now: now, coldDays: days) }
         let picked = { (path: String) in only.map { $0.contains(path) } ?? true }
-        let cold = SessionTiering.sorted(
+        let orderedCold = SessionTiering.sorted(
             decisions.filter { $0.cold && picked($0.candidate.path) }.map(\.candidate),
             by: sort
         )
+        // The size cap is enforced again while snapshotting ("too large to tier" in SessionTierV2), but it must
+        // be excluded BEFORE the `--limit` cut. In `.size` order oversized transcripts sort first; if at least N
+        // of them occupied the first N slots, a prefix cut would hand every slot to files the apply path then
+        // skips while the eligible sessions are reported as `limit` and stay local — repeating the same batch
+        // archives nothing forever (#99 review P1). This mirrors SessionPlan, which filters the cap while
+        // building its cold list. Every other deterministic skip (open, recent, forbidden, referenced,
+        // recently restored, `only` selection) is already excluded above.
+        let sizeEligible = orderedCold.filter { $0.size <= config.sessionMaxFileBytes }
+        let tooLarge = orderedCold.filter { $0.size > config.sessionMaxFileBytes }
+        // `--limit N` batches the size-eligible candidates: the first N in sort order are tiered; the remainder
+        // stay local and are reported in `skipped` with reason `limit` so a batched run is observable in the
+        // JSON report. Applied after sorting so `--sort size --limit N` archives exactly the N largest
+        // tierable sessions.
+        let cappedCold: [SessionCandidate]
+        let limitSkipped: [(String, String)]
+        if let limit, limit > 0, sizeEligible.count > limit {
+            cappedCold = Array(sizeEligible.prefix(limit))
+            limitSkipped = Array(sizeEligible.suffix(sizeEligible.count - limit)).map { ($0.path, "limit") }
+        } else {
+            cappedCold = sizeEligible
+            limitSkipped = []
+        }
+        let cold = cappedCold
         let skipped = decisions.filter { !$0.cold }.map { ($0.candidate.path, $0.reason) }
             + decisions.filter { $0.cold && !picked($0.candidate.path) }.map { ($0.candidate.path, "not selected") }
             + referencedSkips + restored
+            + tooLarge.map { ($0.path, "too large to tier") }
+            + limitSkipped
         guard apply else { return SessionReport(cold: cold.map(\.path), skipped: skipped, applied: false) }
         let outside = pathsOutsideRoots(candidates.map(\.path), roots: roots)
         if !outside.isEmpty {

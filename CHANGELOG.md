@@ -6,6 +6,11 @@ the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- `disklessly sessions --sort size --limit N` now excludes transcripts larger than `sessionMaxFileBytes` before the
+  `--limit` cut, so oversized files no longer occupy the first limit slots; in dry-run output those oversized
+  sessions are reported under `skipped` with reason `too large to tier` (instead of appearing in `cold`), matching
+  the apply-path tier guard. The non-TTY progress reporter announces a degenerate `0/0` snapshot only once even if
+  the callback fires repeatedly.
 - Offloading an Apple `container` image that was pulled for one platform no longer fails with "content with
   digest … not found": when exporting every platform fails that way, the image is saved for this Mac's
   platform (`linux/arm64` on Apple silicon). An image used for other platforms is pulled again for them.

@@ -418,11 +418,16 @@ enum SessionTierV2 {
 
     /// Segments are grouped by (tool, project, month), then cut by size.
     ///
-    /// `sort` carries the CLI's candidate ordering into the apply path (#97 P0): for `.size` the incoming
-    /// size-descending order is preserved inside each partition (with a path tie-break) and partitions are
-    /// emitted largest-total-bytes first, so an early stop during `sessions --apply --sort size` has already
-    /// uploaded and settled the biggest sessions. `.age` keeps the historical lexicographic path order inside
-    /// partitions and the lexicographic partition order, so the default behavior is unchanged.
+    /// `sort` carries the CLI's candidate ordering into the apply path (#96):
+    /// - `.age` keeps the historical behavior exactly: partitions in lexicographic `(tool, project, month)`
+    ///   order and members by path inside each partition.
+    /// - `.size` keeps the global "biggest savings first" promise across partition boundaries (ryanlee2014
+    ///   review on #97): ranking partitions by their *total* bytes still lets a partition of many medium sessions
+    ///   jump ahead of one partition holding a single very large session, so an early stop after the first segment
+    ///   would not capture the biggest reclaim. Instead every size-cut group is ranked by its leading (largest)
+    ///   member's size descending, with the partition key and leader path as deterministic ties; groups are then
+    ///   emitted in that global order. Grouping and segment cutting still happen inside partitions, so each segment
+    ///   remains a valid `(tool, project, month)` archive object.
     private static func pack(_ drafts: [Snap], deviceId: String, config: RuntimeConfig, encrypted: Bool, sort: SessionSort = .age) -> [Group] {
         struct Partition: Hashable, Comparable {
             var tool: String
@@ -437,20 +442,10 @@ enum SessionTierV2 {
                       project: SessionIdentity.projectKey(cwd: snap.member.cwd, encrypted: encrypted),
                       month: SessionIdentity.month(mtimeNs: snap.member.mtimeNs))
         }
-        let orderedPartitions: [Partition]
-        switch sort {
-        case .age:
-            orderedPartitions = byPartition.keys.sorted()
-        case .size:
-            orderedPartitions = byPartition.keys.sorted { lhs, rhs in
-                let lhsBytes = (byPartition[lhs] ?? []).reduce(Int64(0)) { $0 + $1.member.size }
-                let rhsBytes = (byPartition[rhs] ?? []).reduce(Int64(0)) { $0 + $1.member.size }
-                if lhsBytes != rhsBytes { return lhsBytes > rhsBytes }
-                return lhs < rhs
-            }
-        }
-        var groups: [Group] = []
-        for partition in orderedPartitions {
+        // Build the size-cut groups per partition first (the cut is partition-local), preserving the chosen
+        // member order inside each partition.
+        var builtGroups: [Group] = []
+        for partition in byPartition.keys.sorted() {
             let tool = partition.tool
             let members = byPartition[partition] ?? []
             let ordered: [Snap]
@@ -458,8 +453,7 @@ enum SessionTierV2 {
             case .age:
                 ordered = members.sorted { $0.member.path < $1.member.path }
             case .size:
-                // Preserve the incoming size-descending candidate order (the caller sorted `cold`), with the
-                // same deterministic path tie-break SessionTiering.sorted uses for equal sizes.
+                // Size-descending with the same deterministic path tie-break SessionTiering.sorted uses.
                 ordered = members.sorted { lhs, rhs in
                     if lhs.member.size != rhs.member.size { return lhs.member.size > rhs.member.size }
                     return lhs.member.path < rhs.member.path
@@ -468,7 +462,7 @@ enum SessionTierV2 {
             var current: [SessionMemberDraft] = []
             var used: UInt64 = 0
             func flush() {
-                if !current.isEmpty { groups.append(Group(tool: tool, project: partition.project, month: partition.month, members: current)) }
+                if !current.isEmpty { builtGroups.append(Group(tool: tool, project: partition.project, month: partition.month, members: current)) }
                 current = []
                 used = 0
             }
@@ -476,7 +470,7 @@ enum SessionTierV2 {
                 let size = UInt64(max(0, snap.member.size))
                 if size > config.sessionSoloBytes {
                     flush()
-                    groups.append(Group(tool: tool, project: partition.project, month: partition.month, members: [snap.member]))
+                    builtGroups.append(Group(tool: tool, project: partition.project, month: partition.month, members: [snap.member]))
                     continue
                 }
                 if !current.isEmpty && used + size > config.sessionSegmentMaxBytes { flush() }
@@ -484,6 +478,24 @@ enum SessionTierV2 {
                 used += size
             }
             flush()
+        }
+        let groups: [Group]
+        switch sort {
+        case .age:
+            // Historical emission order: partition key, then the groups produced by the path-ordered cut.
+            groups = builtGroups
+        case .size:
+            // Global biggest-first order across partitions: rank each group by its largest member (members are
+            // size-sorted within a group, so the first is the leader), then partition key, then leader path.
+            groups = builtGroups.sorted { lhs, rhs in
+                let lhsLeader = lhs.members.first?.size ?? 0
+                let rhsLeader = rhs.members.first?.size ?? 0
+                if lhsLeader != rhsLeader { return lhsLeader > rhsLeader }
+                let lhsKey = (lhs.tool, lhs.project, lhs.month)
+                let rhsKey = (rhs.tool, rhs.project, rhs.month)
+                if lhsKey != rhsKey { return lhsKey < rhsKey }
+                return (lhs.members.first?.path ?? "") < (rhs.members.first?.path ?? "")
+            }
         }
         return groups.map { group in
             Group(tool: group.tool, project: group.project, month: group.month, members: group.members.map { member in

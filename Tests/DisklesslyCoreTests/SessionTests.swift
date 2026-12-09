@@ -204,6 +204,158 @@ final class SessionTests: XCTestCase {
         XCTAssertEqual(lastFraction, 1.0)
     }
 
+    // #96 follow-up (ryanlee2014 review): ranking partitions by total bytes still puts a partition of many
+    // medium sessions before one partition holding a single much larger session. Size mode must rank emitted
+    // groups globally by their leading member, so the cross-partition biggest session is settled first.
+    func testApplyWithSizeSortRanksGroupsGloballyByLargestMemberAcrossPartitions() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let sessions = root.appendingPathComponent("home/.pi/agent/sessions")
+        try FileManager.default.createDirectory(at: sessions, withIntermediateDirectories: true)
+        let now = Date()
+        let old = now.addingTimeInterval(-(30 * 24 * 60 * 60))
+        // Partition A (cwd projA): 50 medium sessions of ~10 KiB each (~500 KiB total), one segment group.
+        for i in 0..<50 {
+            let url = sessions.appendingPathComponent(String(format: "a-%02d-medium.jsonl", i))
+            let body = "{\"cwd\":\"/tmp/projA\",\"pad\":\"\(String(repeating: "a", count: 9_000))\"}\n"
+            try Data(body.utf8).write(to: url)
+            try FileManager.default.setAttributes([.modificationDate: old], ofItemAtPath: url.path)
+        }
+        // Partition B (cwd projB): one large session of ~200 KiB. Under total-bytes partition ranking A's
+        // ~500 KiB would emit first; under global leader ranking B's 200 KiB leader beats A's ~10 KiB leader.
+        let bigB = sessions.appendingPathComponent("b-00-big.jsonl")
+        let bigBody = "{\"cwd\":\"/tmp/projB\",\"pad\":\"\(String(repeating: "b", count: 190_000))\"}\n"
+        try Data(bigBody.utf8).write(to: bigB)
+        try FileManager.default.setAttributes([.modificationDate: old], ofItemAtPath: bigB.path)
+
+        var config = RuntimeConfig(repoPath: root.appendingPathComponent("repo").path, cacheDir: root.appendingPathComponent("cache").path, stateDir: root.appendingPathComponent("state").path, mountRoot: root.appendingPathComponent("mnt").path, stubDir: root.appendingPathComponent("apps").path)
+        config.sessionRoots = [SessionRoot(tool: "pi", directory: sessions.path)]
+        config.sessionColdDays = 14
+        let backend = try LocalFolderBackend(root: URL(fileURLWithPath: config.repoPath))
+
+        var deleteOrder: [String] = []
+        let report = try SessionArchive.tier(
+            config: config, backend: backend, now: now, apply: true, isOpen: { _ in false },
+            beforeDelete: { path in deleteOrder.append((path as NSString).lastPathComponent) },
+            sort: .size
+        )
+        XCTAssertTrue(report.applied)
+        XCTAssertEqual(report.segments.count, 2, "two partitions -> two segment groups")
+        XCTAssertEqual(deleteOrder.first, "b-00-big.jsonl",
+                       "the single cross-partition largest session must be settled before any medium group member; order=\(deleteOrder.prefix(5))")
+        XCTAssertEqual(report.archived.first?.path.hasSuffix("b-00-big.jsonl"), true)
+        // The first emitted segment must be partition B's group (its object path carries the projB key).
+        XCTAssertTrue(report.segments[0].contains("projB") || report.segments[0].contains("p-"),
+                      "first segment should be the big session's partition: \(report.segments[0])")
+    }
+
+    // #96 follow-up: `--limit N` batches the sorted candidates. Dry run reports only the top N as cold and the
+    // rest as skipped with reason "limit"; apply deletes exactly the capped set and leaves the remainder local.
+    func testTierLimitCapsSortedCandidatesAndReportsLimitSkips() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let sessions = root.appendingPathComponent("home/.pi/agent/sessions")
+        try FileManager.default.createDirectory(at: sessions, withIntermediateDirectories: true)
+        let now = Date()
+        let old = now.addingTimeInterval(-(30 * 24 * 60 * 60))
+        let names = ["aaa-small.jsonl", "mmm-medium.jsonl", "zzz-large.jsonl", "bbb-mid.jsonl"]
+        let sizes: [String: Int] = ["aaa-small.jsonl": 100, "bbb-mid.jsonl": 2_000, "mmm-medium.jsonl": 5_000, "zzz-large.jsonl": 9_000]
+        for name in names {
+            let url = sessions.appendingPathComponent(name)
+            try Data(repeating: 0x61, count: sizes[name] ?? 100).write(to: url)
+            try FileManager.default.setAttributes([.modificationDate: old], ofItemAtPath: url.path)
+        }
+        var config = RuntimeConfig(repoPath: root.appendingPathComponent("repo").path, cacheDir: root.appendingPathComponent("cache").path, stateDir: root.appendingPathComponent("state").path, mountRoot: root.appendingPathComponent("mnt").path, stubDir: root.appendingPathComponent("apps").path)
+        config.sessionRoots = [SessionRoot(tool: "pi", directory: sessions.path)]
+        config.sessionColdDays = 14
+        let backend = try LocalFolderBackend(root: URL(fileURLWithPath: config.repoPath))
+
+        let dry = try SessionArchive.tier(config: config, backend: backend, now: now, apply: false, isOpen: { _ in false }, sort: .size, limit: 2)
+        XCTAssertEqual(dry.cold.map { ($0 as NSString).lastPathComponent }, ["zzz-large.jsonl", "mmm-medium.jsonl"])
+        let limitSkips = dry.skipped.filter { $0.1 == "limit" }.map { ($0.0 as NSString).lastPathComponent }.sorted()
+        XCTAssertEqual(limitSkips, ["aaa-small.jsonl", "bbb-mid.jsonl"])
+
+        var deleted: [String] = []
+        let applied = try SessionArchive.tier(config: config, backend: backend, now: now, apply: true, isOpen: { _ in false }, beforeDelete: { path in deleted.append((path as NSString).lastPathComponent) }, sort: .size, limit: 2)
+        XCTAssertTrue(applied.applied)
+        XCTAssertEqual(deleted.sorted(), ["mmm-medium.jsonl", "zzz-large.jsonl"])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: sessions.appendingPathComponent("zzz-large.jsonl").path), "the capped set is archived and deleted")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: sessions.appendingPathComponent("aaa-small.jsonl").path), "the capped-out remainder stays local")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: sessions.appendingPathComponent("bbb-mid.jsonl").path), "the capped-out remainder stays local")
+    }
+
+    // #99 review P1 (s546126): the `--limit` cut happened before the per-session size cap was applied, and
+    // `tier()` did not pre-filter oversized candidates the way `SessionPlan` does. In `--sort size` order the
+    // oversized files sort first; when at least N of them occupied the first N slots, every slot was then
+    // skipped downstream as "too large to tier" while the eligible sessions were reported as `limit` and left
+    // local, so repeating the same batch archived nothing forever. Oversized candidates must be classified as
+    // `too large to tier` BEFORE the limit cut, and must never appear in `cold` alongside that skip.
+    func testTierLimitExcludesOversizedBeforeCappingSoBatchesMakeProgress() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let sessions = root.appendingPathComponent("home/.pi/agent/sessions")
+        try FileManager.default.createDirectory(at: sessions, withIntermediateDirectories: true)
+        let now = Date()
+        let old = now.addingTimeInterval(-(30 * 24 * 60 * 60))
+        // Reviewer's reproducer shape: two files above the configured 5_000-byte cap, two eligible.
+        let files: [(name: String, bytes: Int)] = [
+            ("huge1.jsonl", 9_000),
+            ("huge2.jsonl", 8_000),
+            ("mid.jsonl", 2_000),
+            ("small.jsonl", 1_000),
+        ]
+        for file in files {
+            let url = sessions.appendingPathComponent(file.name)
+            try Data(repeating: 0x61, count: file.bytes).write(to: url)
+            try FileManager.default.setAttributes([.modificationDate: old], ofItemAtPath: url.path)
+        }
+        var config = RuntimeConfig(repoPath: root.appendingPathComponent("repo").path, cacheDir: root.appendingPathComponent("cache").path, stateDir: root.appendingPathComponent("state").path, mountRoot: root.appendingPathComponent("mnt").path, stubDir: root.appendingPathComponent("apps").path)
+        config.sessionRoots = [SessionRoot(tool: "pi", directory: sessions.path)]
+        config.sessionColdDays = 14
+        config.sessionMaxFileBytes = 5_000
+        let backend = try LocalFolderBackend(root: URL(fileURLWithPath: config.repoPath))
+
+        // Dry run: the cap applies before the limit cut. The two oversized files are skips, not cold members;
+        // the two eligible files fill the N=2 batch.
+        let dry = try SessionArchive.tier(config: config, backend: backend, now: now, apply: false, isOpen: { _ in false }, sort: .size, limit: 2)
+        XCTAssertEqual(dry.cold.map { ($0 as NSString).lastPathComponent }, ["mid.jsonl", "small.jsonl"],
+                       "limit must cap the size-eligible candidates after the size-cap exclusion")
+        let tooLarge = dry.skipped.filter { $0.1 == "too large to tier" }.map { ($0.0 as NSString).lastPathComponent }.sorted()
+        XCTAssertEqual(tooLarge, ["huge1.jsonl", "huge2.jsonl"])
+        XCTAssertFalse(dry.skipped.contains { $0.1 == "limit" }, "eligible count equals the limit, so nothing is limit-skipped")
+        // A report must never list the same path as both a cold batch member and a skip.
+        let coldPaths = Set(dry.cold)
+        XCTAssertTrue(dry.skipped.allSatisfy { !coldPaths.contains($0.0) })
+
+        // Apply run 1: exactly the two eligible sessions are archived and deleted; the oversized pair stays.
+        var deleted: [String] = []
+        let run1 = try SessionArchive.tier(config: config, backend: backend, now: now, apply: true, isOpen: { _ in false },
+                                           beforeDelete: { path in deleted.append((path as NSString).lastPathComponent) },
+                                           sort: .size, limit: 2)
+        XCTAssertTrue(run1.applied)
+        XCTAssertEqual(deleted.sorted(), ["mid.jsonl", "small.jsonl"], "the batch must make real progress instead of stalling")
+        XCTAssertEqual(run1.archived.map { ($0.path as NSString).lastPathComponent }.sorted(), ["mid.jsonl", "small.jsonl"])
+        XCTAssertEqual(run1.cold.map { ($0 as NSString).lastPathComponent }.sorted(), ["mid.jsonl", "small.jsonl"])
+        XCTAssertTrue(run1.skipped.filter { $0.1 == "too large to tier" }.map { ($0.0 as NSString).lastPathComponent }.sorted()
+            == ["huge1.jsonl", "huge2.jsonl"])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: sessions.appendingPathComponent("huge1.jsonl").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: sessions.appendingPathComponent("huge2.jsonl").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: sessions.appendingPathComponent("mid.jsonl").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: sessions.appendingPathComponent("small.jsonl").path))
+
+        // Apply run 2 (repeat the same command): only the oversized pair remains; the batch is empty but reports
+        // the deterministic cap skips instead of replaying the same limit stall.
+        let run2 = try SessionArchive.tier(config: config, backend: backend, now: now, apply: true, isOpen: { _ in false }, sort: .size, limit: 2)
+        XCTAssertTrue(run2.applied)
+        XCTAssertTrue(run2.cold.isEmpty)
+        XCTAssertTrue(run2.archived.isEmpty)
+        XCTAssertEqual(run2.skipped.filter { $0.1 == "too large to tier" }.map { ($0.0 as NSString).lastPathComponent }.sorted(),
+                       ["huge1.jsonl", "huge2.jsonl"])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: sessions.appendingPathComponent("huge1.jsonl").path),
+                       "oversized sessions remain local for the user to handle outside the tier cap")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: sessions.appendingPathComponent("huge2.jsonl").path))
+    }
+
     func testHomeEnvironmentControlsSessionDiscovery() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

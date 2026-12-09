@@ -3,7 +3,7 @@
 `disklessly sessions` plans a hot/cold split for coding-agent transcripts (JSONL, and JSON for Gemini/Qwen chats). A run without `--apply` is a dry run: it prints the plan and does not upload or delete anything.
 
 ```sh
-disklessly sessions [--apply] [--days N] [--home DIR] [--encrypt] [--exclude-from FILE|-]
+disklessly sessions [--apply] [--sort size|age] [--limit N] [--days N] [--home DIR] [--encrypt] [--exclude-from FILE|-]
 disklessly sessions list [--state archived|remote|restored|keptLocal|pendingDelete|all] [--tool ID] [--limit N] [--digest]
 disklessly sessions status [--check-segments]
 disklessly sessions search QUERY [--limit N]
@@ -14,6 +14,12 @@ disklessly sessions verify --legacy
 disklessly sessions key init
 disklessly sessions key status
 ```
+
+`--sort size|age` (default `age`) orders the cold candidates before archiving: `size` is largest transcript bytes first (path tie-break), so a run stopped early still captures the biggest reclaimable space; `age` is oldest modification first. The order survives segment packing: segments stay grouped by `(tool, project, month)` and are cut by the segment size limit, but in `size` mode the emitted groups are ranked globally by their largest member, so a partition holding one multi-gigabyte session is settled before a partition of many medium sessions. In `age` mode the historical lexicographic partition/path order is unchanged.
+
+`--limit N` keeps only the first `N` candidates after `--sort` ordering and tiers exactly those; the remaining candidates stay local and appear in the report's `skipped` list with reason `limit`. This splits a large archive into batches, e.g. `disklessly sessions --apply --sort size --limit 50` archives the 50 largest tierable sessions first; repeat the command for the next batch. The `sessionMaxFileBytes` cap (default 512 MiB) is applied before the limit cut: oversized transcripts are reported as `too large to tier` and never occupy a batch slot, so with `--sort size` a backlog of files above the cap cannot fill every slot and make repeated batches archive nothing. `--limit` on the tier command is distinct from `sessions list`/`search --limit`, which cap displayed rows.
+
+Progress goes to stderr. On a TTY it is one fixed-width bar rewritten in place (`[====> …] n/total sessions, …`), with the trailing newline written once at completion or when the run ends with an error. When stderr is not a TTY (launchd, cron, `nohup … > log`), the run prints plain newline-terminated lines: an initial `session progress: 0/N …` line, then throttled updates (at least 25 sessions or 5 seconds apart) and a final complete line, so redirected logs show progress instead of staying empty until exit. `--json` suppresses the progress rendering entirely.
 
 `--encrypt` applies only to that run. It requires a key from `sessions key init`. `key status` prints the key id and never the key. A second `key init` is rejected. Unknown subcommands and options exit 2.
 

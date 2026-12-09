@@ -83,4 +83,115 @@ final class SessionSortProgressTests: XCTestCase {
         XCTAssertEqual(SessionProgress.formatBytes(8_200_000_000), "7.6 GiB")
         XCTAssertEqual(SessionProgress.formatBytes(22_400_000_000), "20.9 GiB")
     }
+
+    func testRenderLogLineIsPlainAndPercentaged() {
+        let p = SessionProgress(processed: 412, total: 1500, bytesProcessed: 8_000_000_000, totalBytes: 22_000_000_000)
+        let line = p.renderLogLine()
+        XCTAssertTrue(line.hasPrefix("session progress: 412/1500 sessions, "), line)
+        XCTAssertTrue(line.contains(" (27%)"), line)
+        XCTAssertFalse(line.contains("\r"), "log lines must not carry carriage returns")
+        let done = SessionProgress(processed: 10, total: 10, bytesProcessed: 10, totalBytes: 10)
+        XCTAssertTrue(done.renderLogLine().hasSuffix(" (100%)"))
+    }
+
+    // MARK: SessionProgressReporter
+
+    /// Reference sink so the reporter's write closure and the test assertions observe the same array
+    /// (a plain `var` captured by a closure would be boxed separately from a tuple value copy).
+    private final class WriteSink {
+        var lines: [String] = []
+    }
+
+    private func makeReporter(isTTY: Bool, everySessions: Int = 25, everySeconds: TimeInterval = 5)
+        -> (reporter: SessionProgressReporter, sink: WriteSink, advance: (TimeInterval) -> Void) {
+        var current = Date(timeIntervalSince1970: 1_000_000)
+        let sink = WriteSink()
+        let reporter = SessionProgressReporter(
+            isTTY: isTTY,
+            now: { current },
+            write: { sink.lines.append($0) },
+            everySessions: everySessions,
+            everySeconds: everySeconds
+        )
+        return (reporter, sink, { delta in current = current.addingTimeInterval(delta) })
+    }
+
+    func testNonTTYEmitsInitialThrottledAndFinalLogLines() {
+        let rig = makeReporter(isTTY: false, everySessions: 10, everySeconds: 5)
+        let r = rig.reporter
+        // First snapshot (the 0/total announcement) always emits.
+        r.report(SessionProgress(processed: 0, total: 100, bytesProcessed: 0, totalBytes: 1000))
+        XCTAssertEqual(rig.sink.lines.count, 1)
+        XCTAssertTrue(rig.sink.lines[0].hasPrefix("session progress: 0/100"), rig.sink.lines[0])
+        XCTAssertTrue(rig.sink.lines[0].hasSuffix("\n"))
+        // A small count and no elapsed time is throttled.
+        r.report(SessionProgress(processed: 3, total: 100, bytesProcessed: 30, totalBytes: 1000))
+        XCTAssertEqual(rig.sink.lines.count, 1)
+        // Crossing the session count threshold emits.
+        r.report(SessionProgress(processed: 10, total: 100, bytesProcessed: 100, totalBytes: 1000))
+        XCTAssertEqual(rig.sink.lines.count, 2)
+        XCTAssertTrue(rig.sink.lines[1].contains("10/100"))
+        // Time threshold emits even with few sessions.
+        rig.advance(6)
+        r.report(SessionProgress(processed: 12, total: 100, bytesProcessed: 120, totalBytes: 1000))
+        XCTAssertEqual(rig.sink.lines.count, 3)
+        XCTAssertTrue(rig.sink.lines[2].contains("12/100"))
+        // Completion always emits a final line even if throttled.
+        r.report(SessionProgress(processed: 100, total: 100, bytesProcessed: 1000, totalBytes: 1000))
+        XCTAssertEqual(rig.sink.lines.count, 4)
+        XCTAssertTrue(rig.sink.lines[3].contains("100/100") && rig.sink.lines[3].contains("(100%)"))
+        // finish() is a no-op for non-TTY (lines are already closed).
+        r.finish()
+        XCTAssertEqual(rig.sink.lines.count, 4)
+    }
+
+    func testNonTTYZeroTotalEmitsOneLine() {
+        let rig = makeReporter(isTTY: false)
+        rig.reporter.report(SessionProgress(processed: 0, total: 0, bytesProcessed: 0, totalBytes: 0))
+        XCTAssertEqual(rig.sink.lines.count, 1)
+        XCTAssertTrue(rig.sink.lines[0].contains("0/0"))
+    }
+
+    // Daily review P2 on #99: a zero-total snapshot reported on every callback must not emit an unthrottled
+    // log line per callback; the degenerate state is announced once.
+    func testNonTTYRepeatedZeroTotalEmitsOnlyOneLine() {
+        let rig = makeReporter(isTTY: false)
+        let zero = SessionProgress(processed: 0, total: 0, bytesProcessed: 0, totalBytes: 0)
+        for _ in 0..<10 {
+            rig.reporter.report(zero)
+        }
+        XCTAssertEqual(rig.sink.lines.count, 1, "repeated zero-total callbacks must be throttled to one announcement")
+        XCTAssertTrue(rig.sink.lines[0].contains("0/0"))
+    }
+
+    func testTTYWritesBarWithCarriageReturnAndClosesOnceOnCompletion() {
+        let rig = makeReporter(isTTY: true)
+        let r = rig.reporter
+        r.report(SessionProgress(processed: 1, total: 3, bytesProcessed: 1, totalBytes: 3))
+        XCTAssertEqual(rig.sink.lines.count, 1)
+        XCTAssertTrue(rig.sink.lines[0].hasPrefix("\r["), rig.sink.lines[0])
+        XCTAssertFalse(rig.sink.lines[0].hasSuffix("\n"), "incomplete bar must not close the line")
+        // The completion snapshot writes the final bar, then closeLine() writes exactly one newline as a
+        // separate sink call (the reporter's write closure is the raw stderr writer).
+        r.report(SessionProgress(processed: 3, total: 3, bytesProcessed: 3, totalBytes: 3))
+        XCTAssertEqual(rig.sink.lines.count, 3)
+        XCTAssertTrue(rig.sink.lines[1].hasPrefix("\r[") && rig.sink.lines[1].contains("3/3"), rig.sink.lines[1])
+        XCTAssertEqual(rig.sink.lines[2], "\n", "completion writes exactly one closing newline")
+        // finish() after completion must not add a second newline.
+        r.finish()
+        XCTAssertEqual(rig.sink.lines.count, 3)
+    }
+
+    func testTTYFinishClosesAnOpenBarAfterAnError() {
+        let rig = makeReporter(isTTY: true)
+        let r = rig.reporter
+        r.report(SessionProgress(processed: 2, total: 9, bytesProcessed: 2, totalBytes: 9))
+        XCTAssertEqual(rig.sink.lines.count, 1)
+        // The run throws mid-way; the CLI's defer calls finish().
+        r.finish()
+        XCTAssertEqual(rig.sink.lines.count, 2)
+        XCTAssertEqual(rig.sink.lines[1], "\n")
+        r.finish()
+        XCTAssertEqual(rig.sink.lines.count, 2, "finish is idempotent")
+    }
 }
