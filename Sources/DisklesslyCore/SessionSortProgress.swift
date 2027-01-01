@@ -123,7 +123,7 @@ public final class SessionProgressReporter {
     private let everySessions: Int
     private let everySeconds: TimeInterval
 
-    private var barDrawn = false
+    private var lastBarWidth = 0
     private var lineClosed = false
     private var startAnnounced = false
     private var zeroTotalAnnounced = false
@@ -150,8 +150,11 @@ public final class SessionProgressReporter {
     /// Handle one progress snapshot from the archive run.
     public func report(_ progress: SessionProgress) {
         if isTTY {
-            write("\r\(progress.renderBar())")
-            barDrawn = true
+            let bar = progress.renderBar()
+            let width = bar.count
+            let padding = String(repeating: " ", count: max(0, lastBarWidth - width))
+            write("\r\(bar)\(padding)")
+            lastBarWidth = width
             if progress.total > 0 && progress.processed >= progress.total {
                 closeLine()
             }
@@ -198,7 +201,7 @@ public final class SessionProgressReporter {
     }
 
     private func closeLine() {
-        guard barDrawn, !lineClosed else { return }
+        guard lastBarWidth > 0, !lineClosed else { return }
         lineClosed = true
         write("\n")
     }
