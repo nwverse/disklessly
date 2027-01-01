@@ -182,6 +182,25 @@ final class SessionSortProgressTests: XCTestCase {
         XCTAssertEqual(rig.sink.lines.count, 3)
     }
 
+    func testTTYShorterFrameClearsThePreviousByteLabel() {
+        let rig = makeReporter(isTTY: true)
+        let mebibyte: Int64 = 1_048_576
+        let totalBytes = 1025 * mebibyte
+        let before = SessionProgress(processed: 2, total: 3, bytesProcessed: 1023 * mebibyte, totalBytes: totalBytes)
+        let final = SessionProgress(processed: 3, total: 3, bytesProcessed: totalBytes, totalBytes: totalBytes)
+        rig.reporter.report(before)
+        rig.reporter.report(final)
+        rig.reporter.finish()
+
+        var screen = ""
+        for frame in rig.sink.lines where frame.hasPrefix("\r") {
+            let text = frame.dropFirst()
+            screen = String(text) + screen.dropFirst(text.count)
+        }
+        XCTAssertEqual(screen.trimmingCharacters(in: .whitespaces), final.renderBar())
+        XCTAssertEqual(rig.sink.lines.filter { $0 == "\n" }.count, 1)
+    }
+
     func testTTYFinishClosesAnOpenBarAfterAnError() {
         let rig = makeReporter(isTTY: true)
         let r = rig.reporter
